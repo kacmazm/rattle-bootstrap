@@ -52,7 +52,7 @@ jobs:
           test "$mem_kib" -ge 14000000
           # Reserve 24 GiB for swap plus 20 GiB for the observed compiler build peak
           # and a small margin. Do not remove runner image files to fake capacity.
-          free_bytes=$(df -PB1 --output=avail /mnt | tail -1 | tr -d ' ')
+          free_bytes=$(df -B1 --output=avail /mnt | tail -1 | tr -d ' ')
           test "$free_bytes" -ge 51539607552
           for tool in git gcc rustup bazel; do command -v "$tool" >/dev/null; done
 
@@ -103,7 +103,7 @@ jobs:
               printf '\n--- %s ---\n' "$(date -u +%FT%TZ)"
               awk '/MemAvailable:/ {print "MemAvailable_kB=" $2}' /proc/meminfo
               awk '/SwapTotal:/ {print "SwapTotal_kB=" $2} /SwapFree:/ {print "SwapFree_kB=" $2}' /proc/meminfo
-              df -PB1 --output=avail /mnt "$RUNNER_TEMP"
+              df -B1 --output=avail /mnt "$RUNNER_TEMP"
             done
           ) > "$RUNNER_TEMP/rattlelab-artifacts/resource-samples.log" 2>&1 &
           sampler_pid=$!
