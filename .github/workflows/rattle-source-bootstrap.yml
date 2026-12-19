@@ -1,0 +1,147 @@
+name: Build Rattle from upstream source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rattle-source-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+      EXPECTED_RATTLE_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+      JOBS: 3
+      JOB_MEMORY: 4
+    steps:
+      - name: Inspect runner and fail fast on missing requirements
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/rattlelab-artifacts"
+          mkdir -p "$out"
+          {
+            date -u
+            cat /etc/os-release
+            uname -a
+            echo "architecture=$RUNNER_ARCH"
+            echo "cpu_count=$(nproc)"
+            lscpu
+            free -b
+            swapon --show --bytes
+            df -PB1 /mnt "$RUNNER_TEMP"
+            echo "avx2=$(grep -m1 -oE '(^| )avx2( |$)' /proc/cpuinfo || true)"
+            for tool in git gcc clang rustup bazel; do command -v "$tool" || true; done
+            gcc --version | head -1
+            bazel --version
+          } 2>&1 | tee "$out/preflight.log"
+
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$(nproc)" -ge 4
+          grep -qw avx2 /proc/cpuinfo
+          # Upstream's full bootstrap was sized at 32 GiB. Community CI succeeded at
+          # about 15 GiB RAM plus swap; require that physical-memory floor here.
+          mem_kib=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+          test "$mem_kib" -ge 14000000
+          # Reserve 24 GiB for swap plus 20 GiB for the observed compiler build peak
+          # and a small margin. Do not remove runner image files to fake capacity.
+          free_bytes=$(df -PB1 --output=avail /mnt | tail -1 | tr -d ' ')
+          test "$free_bytes" -ge 51539607552
+          for tool in git gcc rustup bazel; do command -v "$tool" >/dev/null; done
+
+      - name: Add 24 GiB temporary swap if not already available
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/rattlelab-artifacts"
+          if ! swapon --noheadings --show=SIZE --bytes |
+            awk '{ total += $1 } END { exit(total >= 24 * 1024 * 1024 * 1024 ? 0 : 1) }'; then
+            sudo fallocate -l 24G /mnt/rattle-swap
+            sudo chmod 600 /mnt/rattle-swap
+            sudo mkswap /mnt/rattle-swap
+            sudo swapon /mnt/rattle-swap
+          fi
+          {
+            free -h
+            swapon --show
+            df -h /mnt "$RUNNER_TEMP"
+          } 2>&1 | tee "$out/swap-and-disk.log"
+
+      - name: Fetch the exact official source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/rattle-upstream"
+          git init -q "$src"
+          git -C "$src" remote add origin https://github.com/anthropics/rattle.git
+          git -C "$src" fetch --depth 1 origin "$RATTLE_COMMIT"
+          git -C "$src" checkout --detach FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$RATTLE_COMMIT"
+          {
+            echo "Rattle commit: $(git -C "$src" rev-parse HEAD)"
+            echo "Bazel: $(cat "$src/rattle/.bazelversion")"
+            echo "Rust toolchain:"
+            cat "$src/antt/rust-toolchain.toml"
+            git -C "$src" status --short --branch
+          } | tee "$RUNNER_TEMP/rattlelab-artifacts/source-and-toolchain.txt"
+
+      - name: Bootstrap using upstream procedure
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rattle-upstream/rattle"
+          (cd ../antt && rustup target add x86_64-unknown-linux-musl)
+          (
+            while sleep 30; do
+              printf '\n--- %s ---\n' "$(date -u +%FT%TZ)"
+              awk '/MemAvailable:/ {print "MemAvailable_kB=" $2}' /proc/meminfo
+              awk '/SwapTotal:/ {print "SwapTotal_kB=" $2} /SwapFree:/ {print "SwapFree_kB=" $2}' /proc/meminfo
+              df -PB1 --output=avail /mnt "$RUNNER_TEMP"
+            done
+          ) > "$RUNNER_TEMP/rattlelab-artifacts/resource-samples.log" 2>&1 &
+          sampler_pid=$!
+          trap 'kill "$sampler_pid" 2>/dev/null || true' EXIT
+          ./bootstrap.sh 2>&1 | tee "$RUNNER_TEMP/rattlelab-artifacts/bootstrap.log"
+          install -m 755 build/rattle "$RUNNER_TEMP/rattlelab-artifacts/rattle"
+          cp LICENSE NOTICE "$RUNNER_TEMP/rattlelab-artifacts/"
+          sha256sum build/rattle | tee "$RUNNER_TEMP/rattlelab-artifacts/compiler.sha256"
+          echo "$EXPECTED_RATTLE_SHA256  build/rattle" | sha256sum --check
+          echo 'Bootstrap success: upstream script reached the stage 4/5 byte comparison.' \
+            | tee "$RUNNER_TEMP/rattlelab-artifacts/bootstrap-result.txt"
+
+      - name: Run official proof and execution smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rattle-upstream/rattle"
+          printf 'hello\n' | bazel run //tests/programs/cat \
+            2>&1 | tee "$RUNNER_TEMP/rattlelab-artifacts/cat-smoke.log"
+          echo 'Smoke result: bazel run exited successfully.' \
+            | tee "$RUNNER_TEMP/rattlelab-artifacts/cat-smoke-result.txt"
+
+      - name: Record final resource use
+        if: always()
+        shell: bash
+        run: |
+          {
+            date -u
+            free -h
+            swapon --show
+            df -h /mnt "$RUNNER_TEMP"
+          } 2>&1 | tee "$RUNNER_TEMP/rattlelab-artifacts/final-resources.log"
+
+      - name: Upload diagnostics and build outputs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rattle-bootstrap-${{ github.run_id }}
+          path: ${{ runner.temp }}/rattlelab-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
