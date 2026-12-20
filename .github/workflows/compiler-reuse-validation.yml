@@ -61,8 +61,9 @@ jobs:
           work="$RUNNER_TEMP/rattle-reuse"
           out="$work/artifacts"
           archive="$work/original-artifact.zip"
-          gh api --method GET --output "$archive" \
-            "/repos/kacmazm/rattle-bootstrap/actions/artifacts/${SOURCE_ARTIFACT_ID}/zip"
+          gh api \
+            "/repos/kacmazm/rattle-bootstrap/actions/artifacts/${SOURCE_ARTIFACT_ID}/zip" \
+            > "$archive"
           printf '%s  %s\n' "$EXPECTED_ARTIFACT_SHA256" "$archive" | sha256sum --check
           unzip -q "$archive" -d "$work/downloaded-artifact"
           test -f "$work/downloaded-artifact/rattle"
