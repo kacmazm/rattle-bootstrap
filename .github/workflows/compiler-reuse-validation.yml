@@ -46,7 +46,6 @@ jobs:
             bazel --version
             command -v sha256sum
             command -v unzip
-            command -v /usr/bin/time
           } 2>&1 | tee "$out/preflight.log"
           test "$RUNNER_OS" = Linux
           test "$RUNNER_ARCH" = X64
@@ -127,28 +126,44 @@ jobs:
           before=$(sha256sum "$compiler" | awk '{print $1}')
           test "$before" = "$EXPECTED_RATTLE_SHA256"
           cd "$src"
+          expected_bazel_version=$(cat .bazelversion)
+          actual_bazel_version=$(bazel --version)
+          test "$actual_bazel_version" = "bazel $expected_bazel_version"
+          printf 'expected_bazel_version=%s\nactual_bazel_version=%s\n' \
+            "$expected_bazel_version" "$actual_bazel_version" \
+            | tee "$out/bazel-version.log"
           start_epoch=$(date +%s)
           set +e
-          printf 'hello\n' | /usr/bin/time -v \
-            bazel --output_user_root="$work/bazel-output" \
-              --noshow_progress --color=no run //tests/programs/cat \
+          printf 'hello\n' | bazel run //tests/programs/cat \
             2>&1 | tee "$out/cat-reuse-smoke.log"
-          status=${PIPESTATUS[1]}
+          pipeline_status=("${PIPESTATUS[@]}")
           set -e
           end_epoch=$(date +%s)
-          echo "smoke_exit_status=$status" | tee "$out/smoke-result.txt"
-          echo "smoke_target_elapsed_seconds=$((end_epoch - start_epoch))" \
-            | tee -a "$out/smoke-result.txt"
-          test "$status" -eq 0
-          grep -Fxq hello "$out/cat-reuse-smoke.log"
-          grep -Fq 'Checking the verdict of //tests/programs/cat:cat' "$out/cat-reuse-smoke.log"
+          input_status=${pipeline_status[0]}
+          status=${pipeline_status[1]}
+          log_status=${pipeline_status[2]}
           after=$(sha256sum "$compiler" | awk '{print $1}')
-          test "$after" = "$EXPECTED_RATTLE_SHA256"
+          {
+            echo "stdin_producer_exit_status=$input_status"
+            echo "smoke_exit_status=$status"
+            echo "log_tee_exit_status=$log_status"
+            echo "smoke_target_elapsed_seconds=$((end_epoch - start_epoch))"
+          } | tee "$out/smoke-result.txt"
           {
             echo "compiler_sha256_before=$before"
             echo "compiler_sha256_after=$after"
-            echo "compiler_hash_unchanged=true"
+            if [ "$before" = "$after" ]; then
+              echo "compiler_hash_unchanged=true"
+            else
+              echo "compiler_hash_unchanged=false"
+            fi
           } | tee "$out/compiler-before-after.log"
+          test "$input_status" -eq 0
+          test "$status" -eq 0
+          test "$log_status" -eq 0
+          test "$after" = "$EXPECTED_RATTLE_SHA256"
+          grep -Fxq hello "$out/cat-reuse-smoke.log"
+          grep -Fq 'Checking the verdict of //tests/programs/cat:cat' "$out/cat-reuse-smoke.log"
 
       - name: Collect diagnostics
         if: always()
