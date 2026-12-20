@@ -46,6 +46,7 @@ jobs:
             bazel --version
             command -v sha256sum
             command -v unzip
+            command -v jq
           } 2>&1 | tee "$out/preflight.log"
           test "$RUNNER_OS" = Linux
           test "$RUNNER_ARCH" = X64
@@ -134,19 +135,21 @@ jobs:
             | tee "$out/bazel-version.log"
           start_epoch=$(date +%s)
           set +e
-          printf 'hello\n' | bazel run //tests/programs/cat \
-            2>&1 | tee "$out/cat-reuse-smoke.log"
+          printf 'hello\n' | bazel run \
+            --build_event_json_file="$out/bazel-events.json" \
+            --build_event_publish_all_actions \
+            //tests/programs/cat \
+            > "$out/cat.stdout" 2> "$out/cat.stderr"
           pipeline_status=("${PIPESTATUS[@]}")
           set -e
           end_epoch=$(date +%s)
           input_status=${pipeline_status[0]}
           status=${pipeline_status[1]}
-          log_status=${pipeline_status[2]}
           after=$(sha256sum "$compiler" | awk '{print $1}')
+          cat "$out/cat.stderr" "$out/cat.stdout" > "$out/cat-reuse-smoke.log"
           {
             echo "stdin_producer_exit_status=$input_status"
             echo "smoke_exit_status=$status"
-            echo "log_tee_exit_status=$log_status"
             echo "smoke_target_elapsed_seconds=$((end_epoch - start_epoch))"
           } | tee "$out/smoke-result.txt"
           {
@@ -160,10 +163,10 @@ jobs:
           } | tee "$out/compiler-before-after.log"
           test "$input_status" -eq 0
           test "$status" -eq 0
-          test "$log_status" -eq 0
           test "$after" = "$EXPECTED_RATTLE_SHA256"
-          grep -Fxq hello "$out/cat-reuse-smoke.log"
-          grep -Fq 'Checking the verdict of //tests/programs/cat:cat' "$out/cat-reuse-smoke.log"
+          scripts/validate-reuse-evidence.sh \
+            "$out/bazel-events.json" "$out/cat.stdout" \
+            "$EXPECTED_RATTLE_SHA256" "$before" "$after"
 
       - name: Collect diagnostics
         if: always()
