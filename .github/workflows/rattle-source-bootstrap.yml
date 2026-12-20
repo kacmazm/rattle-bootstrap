@@ -24,8 +24,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/rattlelab-artifacts"
-          mkdir -p "$out"
+          workspace="$RUNNER_TEMP/rattle-work"
+          out="$workspace/artifacts"
+          cargo_home="$workspace/cargo-home"
+          bazelisk_home="$workspace/bazelisk-home"
+          rustup_home="$workspace/rustup-home"
+          mkdir -p "$out" "$workspace/tmp" "$cargo_home" "$bazelisk_home" "$rustup_home" "$workspace/bazel-output"
+          export TMPDIR="$workspace/tmp"
+          export CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" BAZELISK_HOME="$bazelisk_home"
           {
             date -u
             cat /etc/os-release
@@ -35,9 +41,9 @@ jobs:
             lscpu
             free -b
             swapon --show --bytes
-            df -PB1 /mnt "$RUNNER_TEMP"
+            df -PB1 /mnt "$workspace"
             echo "avx2=$(grep -m1 -oE '(^| )avx2( |$)' /proc/cpuinfo || true)"
-            for tool in git gcc clang rustup bazel; do command -v "$tool" || true; done
+            for tool in git gcc clang rustup cargo bazel sudo; do command -v "$tool" || true; done
             gcc --version | head -1
             bazel --version
           } 2>&1 | tee "$out/preflight.log"
@@ -52,35 +58,56 @@ jobs:
           test "$mem_kib" -ge 14000000
           # Reserve 24 GiB for swap plus 20 GiB for the observed compiler build peak
           # and a small margin. Do not remove runner image files to fake capacity.
-          free_bytes=$(df -B1 --output=avail /mnt | tail -1 | tr -d ' ')
+          free_bytes=$(df -B1 --output=avail "$workspace" | tail -1 | tr -d ' ')
           test "$free_bytes" -ge 51539607552
-          mkdir -p /mnt/rattle-work
-          test "$(stat -c %d /mnt)" = "$(stat -c %d /mnt/rattle-work)"
-          for tool in git gcc rustup bazel; do command -v "$tool" >/dev/null; done
+          test -d "$workspace" && test -w "$workspace" && test -O "$workspace"
+          test -w "$out" && test -O "$out"
+          test "$(stat -c %d /mnt)" = "$(stat -c %d "$workspace")"
+          for dir in "$workspace/tmp" "$CARGO_HOME" "$RUSTUP_HOME" "$BAZELISK_HOME" "$workspace/bazel-output"; do
+            test -d "$dir" && test -w "$dir" && test -O "$dir"
+          done
+          printf 'workspace=%s\nworkspace_owner=%s\nfilesystem_available_bytes=%s\n' \
+            "$workspace" "$(stat -c %U "$workspace")" "$free_bytes" \
+            | tee "$out/workspace-permissions.log"
+          for tool in git gcc rustup cargo bazel sudo fallocate mkswap swapon awk df stat sort tail; do
+            command -v "$tool" >/dev/null
+          done
+          (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))
+          coreutils_version=$(df --version | sed -n '1s/.*) //p')
+          test -n "$coreutils_version"
+          test "$(printf '8.31\n%s\n' "$coreutils_version" | sort -V | head -1)" = 8.31
+          sudo -n true
 
       - name: Add 24 GiB temporary swap if not already available
         shell: bash
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/rattlelab-artifacts"
+          workspace="$RUNNER_TEMP/rattle-work"
+          out="$workspace/artifacts"
+          mkdir -p "$workspace/tmp"
+          export TMPDIR="$workspace/tmp"
           if ! swapon --noheadings --show=SIZE --bytes |
             awk '{ total += $1 } END { exit(total >= 24 * 1024 * 1024 * 1024 ? 0 : 1) }'; then
-            sudo fallocate -l 24G /mnt/rattle-swap
-            sudo chmod 600 /mnt/rattle-swap
-            sudo mkswap /mnt/rattle-swap
-            sudo swapon /mnt/rattle-swap
+            sudo fallocate -l 24G "$workspace/rattle-swap"
+            sudo chmod 600 "$workspace/rattle-swap"
+            sudo mkswap "$workspace/rattle-swap"
+            sudo swapon "$workspace/rattle-swap"
           fi
           {
             free -h
             swapon --show
-            df -h /mnt "$RUNNER_TEMP"
+            df -h /mnt "$RUNNER_TEMP/rattle-work"
           } 2>&1 | tee "$out/swap-and-disk.log"
 
       - name: Fetch the exact official source revision
         shell: bash
         run: |
           set -euo pipefail
-          src="/mnt/rattle-work/rattle-upstream"
+          workspace="$RUNNER_TEMP/rattle-work"
+          out="$workspace/artifacts"
+          mkdir -p "$workspace/tmp"
+          export TMPDIR="$workspace/tmp"
+          src="$workspace/rattle-upstream"
           git init -q "$src"
           git -C "$src" remote add origin https://github.com/anthropics/rattle.git
           git -C "$src" fetch --depth 1 origin "$RATTLE_COMMIT"
@@ -92,41 +119,55 @@ jobs:
             echo "Rust toolchain:"
             cat "$src/antt/rust-toolchain.toml"
             git -C "$src" status --short --branch
-          } | tee "$RUNNER_TEMP/rattlelab-artifacts/source-and-toolchain.txt"
+          } | tee "$out/source-and-toolchain.txt"
 
       - name: Bootstrap using upstream procedure
         shell: bash
         run: |
           set -euo pipefail
-          cd /mnt/rattle-work/rattle-upstream/rattle
+          workspace="$RUNNER_TEMP/rattle-work"
+          out="$workspace/artifacts"
+          cargo_home="$workspace/cargo-home"
+          bazelisk_home="$workspace/bazelisk-home"
+          rustup_home="$workspace/rustup-home"
+          mkdir -p "$workspace/tmp" "$cargo_home" "$rustup_home" "$bazelisk_home"
+          export TMPDIR="$workspace/tmp"
+          export CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" BAZELISK_HOME="$bazelisk_home"
+          cd "$workspace/rattle-upstream/rattle"
           (cd ../antt && rustup target add x86_64-unknown-linux-musl)
           (
             while sleep 30; do
               printf '\n--- %s ---\n' "$(date -u +%FT%TZ)"
               awk '/MemAvailable:/ {print "MemAvailable_kB=" $2}' /proc/meminfo
               awk '/SwapTotal:/ {print "SwapTotal_kB=" $2} /SwapFree:/ {print "SwapFree_kB=" $2}' /proc/meminfo
-              df -B1 --output=avail /mnt "$RUNNER_TEMP"
+              df -B1 --output=avail "$workspace"
             done
-          ) > "$RUNNER_TEMP/rattlelab-artifacts/resource-samples.log" 2>&1 &
+          ) > "$out/resource-samples.log" 2>&1 &
           sampler_pid=$!
           trap 'kill "$sampler_pid" 2>/dev/null || true' EXIT
-          ./bootstrap.sh 2>&1 | tee "$RUNNER_TEMP/rattlelab-artifacts/bootstrap.log"
-          install -m 755 build/rattle "$RUNNER_TEMP/rattlelab-artifacts/rattle"
-          cp LICENSE NOTICE "$RUNNER_TEMP/rattlelab-artifacts/"
-          sha256sum build/rattle | tee "$RUNNER_TEMP/rattlelab-artifacts/compiler.sha256"
+          ./bootstrap.sh 2>&1 | tee "$out/bootstrap.log"
+          install -m 755 build/rattle "$out/rattle"
+          cp LICENSE NOTICE "$out/"
+          sha256sum build/rattle | tee "$out/compiler.sha256"
           echo "$EXPECTED_RATTLE_SHA256  build/rattle" | sha256sum --check
           echo 'Bootstrap success: upstream script reached the stage 4/5 byte comparison.' \
-            | tee "$RUNNER_TEMP/rattlelab-artifacts/bootstrap-result.txt"
+            | tee "$out/bootstrap-result.txt"
 
       - name: Run official proof and execution smoke test
         shell: bash
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/rattle-upstream/rattle"
-          printf 'hello\n' | bazel run //tests/programs/cat \
-            2>&1 | tee "$RUNNER_TEMP/rattlelab-artifacts/cat-smoke.log"
+          workspace="$RUNNER_TEMP/rattle-work"
+          out="$workspace/artifacts"
+          bazelisk_home="$workspace/bazelisk-home"
+          mkdir -p "$workspace/tmp" "$bazelisk_home" "$workspace/bazel-output"
+          export TMPDIR="$workspace/tmp"
+          export BAZELISK_HOME="$bazelisk_home"
+          cd "$workspace/rattle-upstream/rattle"
+          printf 'hello\n' | bazel --output_user_root="$workspace/bazel-output" \
+            run //tests/programs/cat 2>&1 | tee "$out/cat-smoke.log"
           echo 'Smoke result: bazel run exited successfully.' \
-            | tee "$RUNNER_TEMP/rattlelab-artifacts/cat-smoke-result.txt"
+            | tee "$out/cat-smoke-result.txt"
 
       - name: Record final resource use
         if: always()
@@ -137,13 +178,13 @@ jobs:
             free -h
             swapon --show
             df -h /mnt "$RUNNER_TEMP"
-          } 2>&1 | tee "$RUNNER_TEMP/rattlelab-artifacts/final-resources.log"
+          } 2>&1 | tee "$RUNNER_TEMP/rattle-work/artifacts/final-resources.log"
 
       - name: Upload diagnostics and build outputs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rattle-bootstrap-${{ github.run_id }}
-          path: ${{ runner.temp }}/rattlelab-artifacts/
+          path: ${{ runner.temp }}/rattle-work/artifacts/
           if-no-files-found: warn
           retention-days: 7
